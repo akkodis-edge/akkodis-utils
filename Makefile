@@ -88,9 +88,9 @@ $(BUILD)/libowl.so.1: $(BUILD)/libowl.o
 $(BUILD)/libowl.so: $(BUILD)/libowl.so.1
 	ln -sf libowl.so.1 $@
 
-$(BUILD)/owl: owl.py
+$(BUILD)/owl: $(BUILD)/owl.o $(BUILD)/libowl.so
 	mkdir -p $(BUILD)
-	install -m 0755 $< $@
+	$(CXX) -o $@ $^ $(LDFLAGS) -L $(BUILD) -lncurses -lowl
 
 $(BUILD)/libowl.py: libowl.py
 	mkdir -p $(BUILD)
