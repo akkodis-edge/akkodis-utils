@@ -9,8 +9,8 @@ sysconfdir ?= $(prefix)/etc
 systemd_system_unitdir ?= $(libdir)/systemd/system
 python3_sitepackages_dir ?= $(libdir)/python3/site-packages
 
-CFLAGS += -Wall -Wextra -Werror -std=gnu17 -pedantic -O3 -D_GNU_SOURCE -D_TIME_BITS=64 -D_FILE_OFFSET_BITS=64 -fPIC
-CXXFLAGS += -Wall -Wextra -Werror -std=gnu++20 -pedantic -O3 -I$(BUILD) -D_TIME_BITS=64 -D_FILE_OFFSET_BITS=64 -fPIC
+CFLAGS += -I./ -Wall -Wextra -Werror -std=gnu17 -pedantic -O3 -D_GNU_SOURCE -D_TIME_BITS=64 -D_FILE_OFFSET_BITS=64 -fPIC
+CXXFLAGS += -I./ -Wall -Wextra -Werror -std=gnu++20 -pedantic -O3 -I$(BUILD) -D_TIME_BITS=64 -D_FILE_OFFSET_BITS=64 -fPIC
 
 # Disable sanitizers by default
 USE_SANITIZER ?= 0
