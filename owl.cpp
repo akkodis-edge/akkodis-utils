@@ -1,13 +1,18 @@
 #include <iostream>
 #include <algorithm>
 #include <vector>
+#include <memory>
 #include <array>
 #include <span>
+#include <system_error>
 #include <string>
 #include <string_view>
+#include <fcntl.h>
 #include <unistd.h>
+#include <spawn.h>
 #include <ncurses.h>
 #include <cstdio>
+#include <libowl.h>
 
 // bitwise operators for enum class flags
 template <typename Enumeration, typename = typename std::enable_if<std::is_enum<Enumeration>::value, Enumeration>::type>
@@ -32,6 +37,278 @@ template <typename Enumeration, typename = typename std::enable_if<std::is_enum<
 Enumeration operator<<(Enumeration a, Enumeration b)
 {return static_cast<Enumeration>(static_cast<typename std::underlying_type<Enumeration>::type>(a) << static_cast<typename std::underlying_type<Enumeration>::type>(b));}
 
+namespace process {
+
+class PipeBuffer {
+public:
+	/* Get span for used buffer area */
+	std::span<const uint8_t> get() const
+	{
+		return {mbuf.begin(), mpos};
+	}
+
+	/* Get span for free buffer area.
+	 * When buffer is full an additional buf_size will be allocated */
+	std::span<uint8_t> get_free()
+	{
+		if ((mbuf.size() - mpos) < 1)
+			mbuf.insert(mbuf.end(), buf_size, 0);
+		return {&mbuf[mpos], mbuf.size() - mpos};
+	}
+
+	/* Commit bytes written to free buffer area as returned by get_free() */
+	void commit(size_t bytes)
+	{
+		if (bytes > mbuf.size() - mpos) {
+			throw std::invalid_argument("Pipebuffer::commit: Attempting commit of larger than buffer bytes");
+		}
+		mpos += bytes;
+	}
+
+	/* Clear content but keep allocated memory */
+	void clear()
+	{
+		mpos = 0;
+	}
+
+	/* Buffer size will be incremented by buf_size when full */
+	static constexpr inline std::size_t buf_size {4096};
+private:
+	std::size_t mpos {0};
+	std::vector<uint8_t> mbuf;
+};
+
+struct FileDescriptor {
+	FileDescriptor() = default;
+	FileDescriptor(int fd)
+		: mfd(fd)
+	{}
+
+	FileDescriptor(FileDescriptor&& other)
+		: mfd(other.release())
+	{}
+
+	FileDescriptor& operator=(FileDescriptor&& other)
+	{
+		this->close();
+		mfd = other.release();
+		return *this;
+	}
+
+	/* Will close fd if not -1 */
+	~FileDescriptor()
+	{
+		this->close();
+	}
+
+	FileDescriptor(const FileDescriptor&) = delete;
+	FileDescriptor& operator=(const FileDescriptor&) = delete;
+
+	bool valid() const
+	{
+		return mfd != -1;
+	}
+
+	void close()
+	{
+		if (mfd != -1) {
+			::close(mfd);
+			mfd = -1;
+		}
+	}
+
+	int get() const
+	{
+		return mfd;
+	}
+
+	/* release and return fd -- dtor will not close fd*/
+	int release()
+	{
+		const int fd = mfd;
+		mfd = -1;
+		return fd;
+	}
+
+private:
+	int mfd {-1};
+};
+
+class ReadPipe {
+public:
+	ReadPipe() = default;
+	ReadPipe(FileDescriptor fd)
+		: mfd(std::move(fd))
+	{}
+
+	FileDescriptor& fd()
+	{
+		return mfd;
+	}
+
+	/* Read from pipe to buf. Bytes read returned */
+	size_t read(std::span<uint8_t> buf)
+	{
+		std::size_t bytes = 0;
+		if (!mfd.valid())
+			return 0;
+
+		while (bytes < buf.size()) {
+			const ssize_t r = ::read(mfd.get(), buf.data() + bytes, buf.size() - bytes);
+			if (r < 0) {
+				const int e = errno;
+				if (e == EAGAIN || EINTR)
+					break;
+				throw std::system_error(e, std::generic_category(), "pipe: failed read");
+			}
+			if (r == 0) { // EOF received
+				mfd.close();
+				break;
+			}
+			bytes += r;
+		}
+		return bytes;
+	}
+
+private:
+	FileDescriptor mfd;
+};
+
+class WritePipe {
+public:
+	WritePipe() = default;
+	WritePipe(FileDescriptor fd)
+		: mfd(std::move(fd))
+	{}
+
+	FileDescriptor& fd()
+	{
+		return mfd;
+	}
+
+	/* Write from buf to pipe. Bytes written returned */
+	std::size_t write(std::span<const uint8_t> buf)
+	{
+		std::size_t bytes = 0;
+		if (!mfd.valid())
+			return 0;
+
+		while (bytes < buf.size()) {
+			const ssize_t r = ::write(mfd.get(), buf.data() + bytes, buf.size() - bytes);
+			if (r < 0) {
+				const int e = errno;
+				if (e == EAGAIN || EINTR)
+					break;
+				if (e == EPIPE) {
+					mfd.close();
+					break;
+				}
+				throw std::system_error(e, std::generic_category(), "pipe: failed read");
+			}
+			if (r == 0) { // EOF received
+				mfd.close();
+				break;
+			}
+			bytes += r;
+		}
+		return bytes;
+	}
+
+private:
+	FileDescriptor mfd;
+};
+
+/* Create new pipe and return read/write ends */
+std::pair<ReadPipe, WritePipe> make_pipe()
+{
+	int pfd[2] = {-1,-1};
+	if(pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0)
+		throw std::system_error(errno, std::generic_category(), "pipe: failed create");
+	return std::make_pair<ReadPipe, WritePipe>(FileDescriptor(pfd[0]), FileDescriptor(pfd[1]));
+}
+
+class Args {
+public:
+	Args() = default;
+	Args(std::string path, std::vector<std::string> args)
+		: margs(std::move(args))
+	{
+		margs.insert(margs.begin(), std::move(path));
+		mpargs.reserve(margs.size() + 2); // add path as first argument and nullptr as last
+		std::for_each(margs.begin(), margs.end(), [&] (std::string& s) {mpargs.push_back(const_cast<char*>(s.c_str()));});
+		mpargs.push_back(nullptr);
+	}
+
+	/* Vector of null terminated args.
+	 * First char* points to path.
+	 * Last char* equals nullptr.
+	 * Valid during object lifetime. */
+	const std::vector<char*>& args() const
+	{
+		return mpargs;
+	}
+private:
+	std::vector<std::string> margs;
+	std::vector<char*> mpargs;
+};
+
+struct Deleter {
+	void operator()(posix_spawn_file_actions_t* action)
+	{
+		posix_spawn_file_actions_destroy(action);
+	}
+};
+
+void run(const Args& args)
+{
+	pid_t pid {-1};
+	WritePipe parent_stdout;
+	ReadPipe parent_stdin;
+	{
+		WritePipe child_stdout;
+		ReadPipe child_stdin;
+		std::tie(parent_stdin, child_stdout) = make_pipe();
+		std::tie(child_stdin, parent_stdout) = make_pipe();
+
+		posix_spawn_file_actions_t action;
+		if (posix_spawn_file_actions_init(&action) != 0)
+			throw std::system_error(errno, std::generic_category(), "posix_spawn_file_actions_init: failed");
+		auto at_exit = std::unique_ptr<posix_spawn_file_actions_t, Deleter>(&action);
+
+		int r = 0;
+
+		/* close parent end of pipes*/
+		r = posix_spawn_file_actions_addclose(&action, parent_stdin.fd().get());
+		if (r != 0)
+			throw std::system_error(r, std::generic_category(), "posix_spawn_file_actions_addclose: failed");
+		r = posix_spawn_file_actions_addclose(&action, parent_stdout.fd().get());
+		if (r != 0)
+			throw std::system_error(r, std::generic_category(), "posix_spawn_file_actions_addclose: failed");
+
+		/* stdin from our pipe */
+		r = posix_spawn_file_actions_adddup2(&action, child_stdin.fd().get(), STDIN_FILENO);
+		if (r != 0)
+			throw std::system_error(r, std::generic_category(), "posix_spawn_file_actions_adddup2: failed");
+
+		/* stdout and stderr to our pipe */
+		r = posix_spawn_file_actions_adddup2(&action, child_stdout.fd().get(), STDOUT_FILENO);
+		if (r != 0)
+			throw std::system_error(r, std::generic_category(), "posix_spawn_file_actions_adddup2: failed");
+		r = posix_spawn_file_actions_adddup2(&action, child_stdout.fd().get(), STDERR_FILENO);
+		if (r != 0)
+			throw std::system_error(r, std::generic_category(), "posix_spawn_file_actions_adddup2: failed");
+
+		/* spawn process*/
+		if (posix_spawn(&pid, args.args()[0], &action, nullptr, args.args().data(), nullptr) != 0)
+			throw std::system_error(errno, std::generic_category(), "posix_spawn: failed");
+	}
+
+	// FIXME: send stdin
+	// FIXME: read stdout
+	// FIXME: add timeout
+}
+
+} // namespace process
 
 struct Size {
 	int y {0};
@@ -208,6 +485,165 @@ private:
 	std::array<WINDOW*, Index(WindowType::size)> mwindows;
 };
 
+class Datapoints {
+public:
+	Datapoints() = default;
+	Datapoints(struct libowl_datapoints* dp)
+		: mdp(dp)
+	{}
+	Datapoints(const Datapoints&) = delete;
+	Datapoints& operator=(const Datapoints&) = delete;
+	Datapoints(Datapoints&& other)
+		: mdp(other.mdp)
+	{
+		other.mdp = nullptr;
+	}
+	Datapoints& operator=(Datapoints&& other)
+	{
+		if (mdp != nullptr) {
+			libowl_datapoints_free(mdp);
+			mdp = nullptr;
+		}
+		std::swap(mdp, other.mdp);
+		return *this;
+	}
+	~Datapoints()
+	{
+		if (mdp != nullptr)
+			libowl_datapoints_free(mdp);
+	}
+
+	const struct libowl_datapoints* cget() const
+	{
+		return mdp;
+	}
+
+	bool update()
+	{
+		const int r = libowl_datapoints_update(mdp);
+		if (r < 0)
+			throw std::system_error(-r, std::generic_category(), "Failed updating datapoints");
+		return r == 1;
+	}
+
+private:
+	struct libowl_datapoints *mdp {nullptr};
+};
+
+class Owl {
+public:
+	Owl(const std::string& path)
+	{
+		const int r = libowl_open(&mowl, path.c_str(), 0);
+		if (r != 0)
+			throw std::system_error(-r, std::generic_category(), "Failed opening database");
+	}
+	Owl(const Owl&) = delete;
+	Owl& operator=(const Owl&) = delete;
+	Owl(Owl&& other)
+		:mowl (other.mowl)
+	{
+		other.mowl = nullptr;
+	}
+	Owl& operator=(Owl&& other)
+	{
+		if (mowl != nullptr) {
+			libowl_close(mowl);
+			mowl = nullptr;
+		}
+		std::swap(mowl, other.mowl);
+		return *this;
+	}
+	~Owl()
+	{
+		if (mowl != nullptr)
+			libowl_close(mowl);
+	}
+
+	Datapoints create_datapoints(int points, double interval, std::vector<struct libowl_filter> filters, int options)
+	{
+		struct libowl_datapoints *dp {nullptr};
+		const int r = libowl_datapoints_create(mowl, &dp, points, interval, filters.data(), filters.size(), options);
+		if (r != 0)
+			throw std::system_error(-r, std::generic_category(), "Failed creating datapoints");
+		return {dp};
+	}
+
+private:
+	struct libowl *mowl {nullptr};
+};
+
+static double process_value(int value, int type)
+{
+	switch(type) {
+	case LIBOWL_SENSOR_TEMP:
+	case LIBOWL_SENSOR_VOLTAGE:
+	case LIBOWL_SENSOR_CURRENT:
+		return (double) value / 1000.0;
+	case LIBOWL_SENSOR_RATIO:
+		return (double) value / 10000.0;
+	case LIBOWL_SENSOR_COUNTER:
+		break;
+	}
+	return (double) value;
+}
+
+class Gnuplot {
+public:
+	void update(const Datapoints& dp)
+	{
+		int r = 0;
+		mbuf.clear();
+
+		const struct libowl_datapoints *cdp = dp.cget();
+
+		/* get sensor count */
+		const int sensor_count = libowl_datapoints_sensor(cdp, -1, nullptr, nullptr);
+		if (sensor_count < 0)
+			throw std::system_error(-sensor_count, std::generic_category(), "Failed readings datapoints sensor count");
+
+		for (int i = 0; i < sensor_count; ++i) {
+			/* retrieve sensor data */
+			char *name {nullptr};
+			int type {0};
+			r = libowl_datapoints_sensor(cdp, i, &name, &type);
+			if (r != 0)
+				throw std::system_error(-r, std::generic_category(), "Failed readings datapoints sensor");
+
+			/* Add header for gnuplot data */
+			mbuf += "$Data{" + std::to_string(i) +"} << EOD\n";
+
+			/* get value count */
+			const int value_count = libowl_datapoints_sensor_data(cdp, i, -1, nullptr, nullptr);
+			if (value_count < 0)
+				throw std::system_error(-value_count, std::generic_category(), "Failed readings datapoints value count");
+
+			for (int j = 0; i < value_count; ++i) {
+				/* Retrieve value data */
+				int value {0};
+				double epoch {0};
+				r = libowl_datapoints_sensor_data(cdp, i, j, &value, &epoch);
+				if (r != 0)
+					throw std::system_error(-value_count, std::generic_category(), "Failed readings datapoints value");
+
+				/* append to gnuplot data */
+				mbuf += std::to_string(epoch) + " " + std::to_string(process_value(value, type)) + "\n";
+			}
+			/* terminate gnuplot data */
+			mbuf += "EOD\n";
+		}
+	}
+
+	const std::string& plot() const
+	{
+		return mbuf;
+	}
+
+private:
+	std::string mbuf;
+	process::Args margs {"cat", {"-"}};
+};
+
 class Curses {
 public:
 	enum Button {
@@ -230,6 +666,7 @@ public:
 		dirty_graph1 = 1 << 1,
 		dirty_graph2 = 1 << 2,
 		dirty_all    = dirty_footer | dirty_graph1 | dirty_graph2,
+		update_range = 1 << 3,
 	};
 
 	const char* button_string(int button)
@@ -251,8 +688,27 @@ public:
 		return "INVAL";
 	}
 
-	Curses()
-		: mstdscr(::initscr()), mwin(ncurses::window::size(mstdscr))
+	double button_to_interval(int button, int points)
+	{
+		switch (button) {
+		case Button::year:
+			return 60.0 * 60.0 * 24.0 * 365.0 / points;
+		case Button::month:
+			return 60.0 * 60.0 * 24.0 * 30.0 / points;
+		case Button::week:
+			return 60.0 * 60.0 * 24.0 * 7.0 / points;
+		case Button::day:
+			return 60.0 * 60.0 * 24.0 / points;
+		case Button::hour:
+			return 60.0 * 60.0 / points;
+		case Button::minute:
+			return 60.0 / points;
+		}
+		throw std::runtime_error("Invalid button for range: " + std::to_string(button));
+	}
+
+	Curses(Owl owl)
+		: mowl(std::move(owl)), mstdscr(::initscr()), mwin(ncurses::window::size(mstdscr))
 	{
 		/* mandatory refresh call after initscr() */
 		::refresh();
@@ -341,6 +797,10 @@ public:
 		/* check whether to redraw footer */
 		if (new_pos != mpos || new_sel != msel)
 			mflags |= Flags::dirty_footer;
+		/* check whether data range has changed */
+		if (new_sel != msel)
+			mflags |= Flags::update_range;
+
 		mpos = new_pos;
 		msel = new_sel;
 
@@ -355,9 +815,35 @@ public:
 	{
 		handle_input();
 
+		if ((mflags & Flags::update_range) == Flags::update_range) {
+			const int points {100};
+			const double interval = button_to_interval(msel, points);
+			std::vector<struct libowl_filter> graph1_filters(1);
+			int r = libowl_filter_type(&graph1_filters.at(0), LIBOWL_OP_EQUAL, LIBOWL_SENSOR_TEMP);
+			if (r != 0)
+				throw std::system_error(-r, std::generic_category(), "Failed creating filter");
+			mdp_graph1 = mowl.create_datapoints(points, interval, graph1_filters, LIBOWL_DATAPOINTS_AVG);
+			std::vector<struct libowl_filter> graph2_filters(1);
+			r = libowl_filter_type(&graph2_filters.at(0), LIBOWL_OP_EQUAL, LIBOWL_SENSOR_RATIO);
+			if (r != 0)
+				throw std::system_error(-r, std::generic_category(), "Failed creating filter");
+			mdp_graph2 = mowl.create_datapoints(points, interval, graph2_filters, LIBOWL_DATAPOINTS_AVG);
+			mflags &= ~(Flags::update_range);
+		}
+
+		/* check if datapoints have updates and redraw graph if yes */
+		if (mdp_graph1.update()) {
+			mgnuplot_graph1.update(mdp_graph1);
+			mflags |= Flags::dirty_graph1;
+		}
+		if (mdp_graph2.update()) {
+			mgnuplot_graph2.update(mdp_graph2);
+			mflags |= Flags::dirty_graph2;
+		}
+
 		if ((mflags & Flags::dirty_graph1) == Flags::dirty_graph1) {
 			::wclear(mwin[WindowType::graph1]);
-			::wprintw(mwin[WindowType::graph1], "graph1");
+			::wprintw(mwin[WindowType::graph1], mgnuplot_graph1.plot().c_str());
 			::wrefresh(mwin[WindowType::graph1]);
 			::wclear(mwin[WindowType::graph1_info]);
 			::wprintw(mwin[WindowType::graph1_info], "graph1_info");
@@ -366,7 +852,7 @@ public:
 		}
 		if ((mflags & Flags::dirty_graph2) == Flags::dirty_graph2) {
 			::wclear(mwin[WindowType::graph2]);
-			::wprintw(mwin[WindowType::graph2], "graph2");
+			::wprintw(mwin[WindowType::graph2], mgnuplot_graph2.plot().c_str());
 			::wrefresh(mwin[WindowType::graph2]);
 			::wclear(mwin[WindowType::graph2_info]);
 			::wprintw(mwin[WindowType::graph2_info], "graph2_info");
@@ -380,11 +866,16 @@ public:
 	}
 
 private:
+	Owl mowl;
+	Datapoints mdp_graph1;
+	Gnuplot mgnuplot_graph1;
+	Datapoints mdp_graph2;
+	Gnuplot mgnuplot_graph2;
 	WINDOW *mstdscr;
 	Windows mwin;
 	int msel {Button::hour};
 	int mpos {Button::hour};
-	Flags mflags {Flags::dirty_all};
+	Flags mflags {Flags::dirty_all | Flags::update_range};
 };
 
 int main(int argc, char *argv[])
@@ -418,7 +909,7 @@ int main(int argc, char *argv[])
 		if (config.database.empty())
 			throw std::invalid_argument("Missing mandatory argument --database");
 
-		Curses curses;
+		Curses curses(Owl(config.database));
 		while (1) {
 			curses.operate();
 			usleep(100000);
