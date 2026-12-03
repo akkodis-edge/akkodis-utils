@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <vector>
 #include <memory>
+#include <chrono>
 #include <array>
 #include <span>
 #include <system_error>
@@ -9,6 +10,10 @@
 #include <string_view>
 #include <fcntl.h>
 #include <unistd.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <sys/types.h>
+#include <sys/syscall.h>
 #include <spawn.h>
 #include <ncurses.h>
 #include <cstdio>
@@ -257,16 +262,33 @@ struct Deleter {
 	{
 		posix_spawn_file_actions_destroy(action);
 	}
+	void operator()(int* fd)
+	{
+		if (*fd > -1) {
+			syscall(SYS_pidfd_send_signal, *fd, SIGILL, NULL, 0);
+			siginfo_t info;
+			waitid(P_PIDFD, *fd, &info, 0);
+			close(*fd);
+		}
+	}
 };
 
-void run(const Args& args)
+enum {
+	POLL_PID,
+	POLL_READ,
+	POLL_WRITE,
+	POLL_SIZE,
+};
+
+std::string run(const Args& args, const std::string& input)
 {
-	pid_t pid {-1};
 	WritePipe parent_stdout;
 	ReadPipe parent_stdin;
+	int pidfd = -1;
 	{
 		WritePipe child_stdout;
 		ReadPipe child_stdin;
+		pid_t pid {-1};
 		std::tie(parent_stdin, child_stdout) = make_pipe();
 		std::tie(child_stdin, parent_stdout) = make_pipe();
 
@@ -301,11 +323,94 @@ void run(const Args& args)
 		/* spawn process*/
 		if (posix_spawn(&pid, args.args()[0], &action, nullptr, args.args().data(), nullptr) != 0)
 			throw std::system_error(errno, std::generic_category(), "posix_spawn: failed");
+
+		/* open fd to process for polling */
+		pidfd = (int) syscall(SYS_pidfd_open, pid, 0);
+		if (pidfd < 0) {
+			kill(pid, SIGKILL);
+			int status = 0;
+			waitpid(pid, &status, 0);
+			throw std::system_error(errno, std::generic_category(), "pidfd_open: failed");
+		}
+	}
+	auto at_exit = std::unique_ptr<int, Deleter>(&pidfd);
+
+	struct pollfd pfd[POLL_SIZE];
+	pfd[POLL_PID].fd = pidfd;
+	pfd[POLL_PID].events = POLLIN | POLLHUP;
+	pfd[POLL_PID].revents = 0;
+	pfd[POLL_READ].fd = parent_stdin.fd().get();
+	pfd[POLL_READ].events = POLLIN | POLLHUP;
+	pfd[POLL_READ].revents = 0;
+	pfd[POLL_WRITE].fd = parent_stdout.fd().get();
+	pfd[POLL_WRITE].events = POLLOUT | POLLHUP;
+	pfd[POLL_WRITE].revents = 0;
+
+	auto data_to_child = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(input.data()), input.size());
+	PipeBuffer buffer;
+	const auto start_time = std::chrono::steady_clock::now();
+	const std::chrono::milliseconds ptimeout(5000);
+
+	while (true) {
+		/* avoid busy waiting and poll for ready child
+		 * with 10ms timeout */
+		int r = poll(pfd, POLL_SIZE, 10);
+		if (r < 0)
+			throw std::system_error(errno, std::generic_category(), "poll: failed");
+		if (pfd[POLL_PID].revents != 0) {
+			/* finished */
+			siginfo_t info {};
+			r = waitid(P_PIDFD, pidfd, &info, WEXITED | WSTOPPED);
+			if (r != 0)
+				throw std::system_error(errno, std::generic_category(), "waitid: failed");
+			switch(info.si_code) {
+			case CLD_EXITED: /* verify returncode */
+				if (info.si_status != 0)
+					throw std::runtime_error("process returned non-zero: " + std::to_string(info.si_status));
+				break; /* success !*/
+			case CLD_KILLED: /* signal */
+			case CLD_STOPPED:
+			case CLD_DUMPED:
+				throw std::runtime_error("process killed by signal: " + std::to_string(info.si_status));
+			default:
+				throw std::runtime_error("process exit unknown: " + std::to_string(info.si_code));
+			}
+			if (close(pidfd) != 0)
+				throw std::system_error(errno, std::generic_category(), "process close: failed");
+			pidfd = -1;
+		}
+
+		/* read from child stdout */
+		if (pfd[POLL_READ].revents != 0) {
+			pfd[POLL_READ].revents = 0;
+			auto buf = buffer.get_free();
+			const size_t bytes = parent_stdin.read(buf);
+			buffer.commit(bytes);
+			/* pipe closed if 0 */
+			if (bytes == 0)
+				pfd[POLL_READ].events = 0;
+			/* no more to read if returned bytes is less than buffer size */
+			if (bytes < buf.size())
+				break;
+		}
+
+		/* write to child stdin */
+		if ((pfd[POLL_WRITE].revents & POLLOUT) == POLLOUT) {
+			pfd[POLL_WRITE].revents = 0;
+			parent_stdout.write(data_to_child);
+			/* assume all data written */
+			pfd[POLL_WRITE].events = 0;
+		}
+
+		if (pidfd < 0) /* done */
+			break;
+
+		if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time) > ptimeout)
+			throw std::runtime_error("process timeout");
 	}
 
-	// FIXME: send stdin
-	// FIXME: read stdout
-	// FIXME: add timeout
+	auto all_data = buffer.get();
+	return std::string(reinterpret_cast<const char*>(all_data.data()), all_data.size());
 }
 
 } // namespace process
@@ -588,12 +693,29 @@ static double process_value(int value, int type)
 	return (double) value;
 }
 
+static const char* gnuplot_yformat(int type)
+{
+	switch (type) {
+	case LIBOWL_SENSOR_TEMP:
+		return "%.1fC";
+	case LIBOWL_SENSOR_VOLTAGE:
+		return "%.1fV";
+	case LIBOWL_SENSOR_CURRENT:
+		return "%.1fA";
+	case LIBOWL_SENSOR_RATIO:
+		return "%.1f%%";
+	case LIBOWL_SENSOR_COUNTER:
+		return "%d";
+	}
+	return "%.1f";
+}
+
 class Gnuplot {
 public:
-	void update(const Datapoints& dp)
+	void update(const Datapoints& dp, const Size& max, int yformat)
 	{
 		int r = 0;
-		mbuf.clear();
+		std::string gnuplot_stdin;
 
 		const struct libowl_datapoints *cdp = dp.cget();
 
@@ -602,6 +724,7 @@ public:
 		if (sensor_count < 0)
 			throw std::system_error(-sensor_count, std::generic_category(), "Failed readings datapoints sensor count");
 
+		/* Add data arrays */
 		for (int i = 0; i < sensor_count; ++i) {
 			/* retrieve sensor data */
 			char *name {nullptr};
@@ -611,27 +734,53 @@ public:
 				throw std::system_error(-r, std::generic_category(), "Failed readings datapoints sensor");
 
 			/* Add header for gnuplot data */
-			mbuf += "$Data{" + std::to_string(i) +"} << EOD\n";
+			gnuplot_stdin += "$Data" + std::to_string(i) + " << EOD\n";
 
 			/* get value count */
 			const int value_count = libowl_datapoints_sensor_data(cdp, i, -1, nullptr, nullptr);
 			if (value_count < 0)
 				throw std::system_error(-value_count, std::generic_category(), "Failed readings datapoints value count");
 
-			for (int j = 0; i < value_count; ++i) {
+			for (int j = 0; j < value_count; ++j) {
 				/* Retrieve value data */
 				int value {0};
 				double epoch {0};
 				r = libowl_datapoints_sensor_data(cdp, i, j, &value, &epoch);
 				if (r != 0)
-					throw std::system_error(-value_count, std::generic_category(), "Failed readings datapoints value");
+					throw std::system_error(-r, std::generic_category(), "Failed readings datapoints value");
 
 				/* append to gnuplot data */
-				mbuf += std::to_string(epoch) + " " + std::to_string(process_value(value, type)) + "\n";
+				gnuplot_stdin += std::to_string(epoch) + " " + std::to_string(process_value(value, type)) + "\n";
 			}
 			/* terminate gnuplot data */
-			mbuf += "EOD\n";
+			gnuplot_stdin += "EOD\n";
 		}
+
+		/* Add instructions */
+		gnuplot_stdin += "set terminal dumb mono " + std::to_string(max.x) + "," + std::to_string(max.y) + "\n";
+		gnuplot_stdin += "set xdata time\n";
+		gnuplot_stdin += "set timefmt \"%s\"\n";
+		gnuplot_stdin += "set key outside\n";
+		gnuplot_stdin += "set format x \"\"\n";
+		gnuplot_stdin += "set xtics nomirror time\n";
+		gnuplot_stdin += "set ytics nomirror\n";
+		gnuplot_stdin += std::string("set format y \"") + gnuplot_yformat(yformat) + "\"\n";
+
+		/* Add plots */
+		for (int i = 0; i < sensor_count; ++i) {
+			/* retrieve sensor data */
+			char *name {nullptr};
+			int type {0};
+			r = libowl_datapoints_sensor(cdp, i, &name, &type);
+			if (r != 0)
+				throw std::system_error(-r, std::generic_category(), "Failed readings datapoints sensor");
+
+			gnuplot_stdin += i == 0 ? "plot" : ",";
+			gnuplot_stdin += " $Data" + std::to_string(i) + " using 1:2 with line title \"" + name + "\"";
+		}
+		gnuplot_stdin += "\n";
+
+		mbuf = process::run(margs, gnuplot_stdin);
 	}
 
 	const std::string& plot() const
@@ -641,7 +790,7 @@ public:
 
 private:
 	std::string mbuf;
-	process::Args margs {"cat", {"-"}};
+	process::Args margs {"/usr/bin/gnuplot", {}};
 };
 
 class Curses {
@@ -833,11 +982,11 @@ public:
 
 		/* check if datapoints have updates and redraw graph if yes */
 		if (mdp_graph1.update()) {
-			mgnuplot_graph1.update(mdp_graph1);
+			mgnuplot_graph1.update(mdp_graph1, ncurses::window::size(mwin[WindowType::graph1]), LIBOWL_SENSOR_TEMP);
 			mflags |= Flags::dirty_graph1;
 		}
 		if (mdp_graph2.update()) {
-			mgnuplot_graph2.update(mdp_graph2);
+			mgnuplot_graph2.update(mdp_graph2, ncurses::window::size(mwin[WindowType::graph2]), LIBOWL_SENSOR_RATIO);
 			mflags |= Flags::dirty_graph2;
 		}
 
