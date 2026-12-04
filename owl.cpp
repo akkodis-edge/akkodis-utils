@@ -631,6 +631,16 @@ public:
 		return r == 1;
 	}
 
+	std::pair<double, double> range() const
+	{
+		double from {0.0};
+		double to {0.0};
+		const int r = libowl_datapoints_range(mdp, -1, &from, &to);
+		if (r < 0)
+			throw std::system_error(-r, std::generic_category(), "Failed reading datapoints range");
+		return {from, to};
+	}
+
 private:
 	struct libowl_datapoints *mdp {nullptr};
 };
@@ -960,6 +970,40 @@ public:
 		}
 	}
 
+	void refresh_info(WINDOW* win, const Datapoints& dp)
+	{
+		::wclear(win);
+		const auto max = ncurses::window::size(win);
+		auto [from, to] = dp.range();
+		time_t from_t = static_cast<time_t>(from);
+		struct tm from_tm {};
+		if (gmtime_r(&from_t, &from_tm) == nullptr)
+			throw std::system_error(errno, std::generic_category(), "Failed gmtime_r");
+		constexpr size_t timebuf_size {128};
+		char timebuf[timebuf_size];
+		size_t written = strftime(timebuf, 128, "%Y-%m-%d %H:%M:%S", &from_tm);
+		if (written == 0)
+			throw std::runtime_error("strftime no bytes written to buffer");
+		::mvwprintw(win, 0, 0, timebuf);
+
+		time_t to_t = static_cast<time_t>(to);
+		struct tm to_tm {};
+		if (gmtime_r(&to_t, &to_tm) == nullptr)
+			throw std::system_error(errno, std::generic_category(), "Failed gmtime_r");
+		written = strftime(timebuf, 128, "%Y-%m-%d %H:%M:%S", &to_tm);
+		if (written == 0)
+			throw std::runtime_error("strftime no bytes written to buffer");
+		::mvwprintw(win, 0, max.x - written, timebuf);
+		::wrefresh(win);
+	}
+
+	void refresh_graph(WINDOW* win, const std::string& input)
+	{
+		::wclear(win);
+		::wprintw(win, input.c_str());
+		::wrefresh(win);
+	}
+
 	void operate()
 	{
 		handle_input();
@@ -991,21 +1035,13 @@ public:
 		}
 
 		if ((mflags & Flags::dirty_graph1) == Flags::dirty_graph1) {
-			::wclear(mwin[WindowType::graph1]);
-			::wprintw(mwin[WindowType::graph1], mgnuplot_graph1.plot().c_str());
-			::wrefresh(mwin[WindowType::graph1]);
-			::wclear(mwin[WindowType::graph1_info]);
-			::wprintw(mwin[WindowType::graph1_info], "graph1_info");
-			::wrefresh(mwin[WindowType::graph1_info]);
+			refresh_graph(mwin[WindowType::graph1], mgnuplot_graph1.plot());
+			refresh_info(mwin[WindowType::graph1_info], mdp_graph1);
 			mflags &= ~(Flags::dirty_graph1);
 		}
 		if ((mflags & Flags::dirty_graph2) == Flags::dirty_graph2) {
-			::wclear(mwin[WindowType::graph2]);
-			::wprintw(mwin[WindowType::graph2], mgnuplot_graph2.plot().c_str());
-			::wrefresh(mwin[WindowType::graph2]);
-			::wclear(mwin[WindowType::graph2_info]);
-			::wprintw(mwin[WindowType::graph2_info], "graph2_info");
-			::wrefresh(mwin[WindowType::graph2_info]);
+			refresh_graph(mwin[WindowType::graph2], mgnuplot_graph2.plot());
+			refresh_info(mwin[WindowType::graph2_info], mdp_graph2);
 			mflags &= ~(Flags::dirty_graph2);
 		}
 		if ((mflags & Flags::dirty_footer) == Flags::dirty_footer) {
