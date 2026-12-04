@@ -767,7 +767,8 @@ public:
 		}
 
 		/* Add instructions */
-		gnuplot_stdin += "set terminal dumb mono " + std::to_string(max.x) + "," + std::to_string(max.y) + "\n";
+		gnuplot_stdin += "set terminal dumb ansi " + std::to_string(max.x) + "," + std::to_string(max.y - 1) + "\n";
+		gnuplot_stdin += "set colorsequence default\n";
 		gnuplot_stdin += "set xdata time\n";
 		gnuplot_stdin += "set timefmt \"%s\"\n";
 		gnuplot_stdin += "set key outside\n";
@@ -814,11 +815,33 @@ public:
 		minute,
 	};
 
-	enum Color {
-		button = 1,
-		pos,
-		selected,
-	};
+	int color_multiplier(int color)
+	{
+		switch (color) {
+		case COLOR_BLACK:
+			return 0;
+		case COLOR_RED:
+			return 1;
+		case COLOR_GREEN:
+			return 2;
+		case COLOR_YELLOW:
+			return 3;
+		case COLOR_BLUE:
+			return 4;
+		case COLOR_MAGENTA:
+			return 5;
+		case COLOR_CYAN:
+			return 6;
+		case COLOR_WHITE:
+			return 7;
+		}
+		throw std::runtime_error("unsupported color: " + std::to_string(color));
+	}
+
+	int color_pair_index(int fg, int bg)
+	{
+		return (color_multiplier(fg) * 8) + color_multiplier(bg) + 1;
+	}
 
 	enum class Flags {
 		dirty_footer = 1 << 0,
@@ -879,11 +902,14 @@ public:
 		::noecho();
 
 		/* enable color mode if possible */
-		if (has_colors()) {
-			start_color();
-			init_pair(Color::button, COLOR_BLUE, COLOR_BLACK);
-			init_pair(Color::pos, COLOR_MAGENTA, COLOR_BLACK);
-			init_pair(Color::selected, COLOR_BLUE, COLOR_MAGENTA);
+		if (::has_colors()) {
+			::start_color();
+			constexpr std::array<int, 8> colors {COLOR_BLACK, COLOR_RED, COLOR_GREEN, COLOR_YELLOW,
+										COLOR_BLUE, COLOR_MAGENTA, COLOR_CYAN, COLOR_WHITE};
+			for (int fg : colors) {
+				for (int bg : colors)
+					::init_pair(color_pair_index(fg, bg), fg, bg);
+			}
 		}
 	}
 
@@ -905,13 +931,13 @@ public:
 		for (int i = Button::year; i < Button::minute + 1; ++i) {
 			int attr {0};
 			if (i == msel && i == mpos)
-				attr = COLOR_PAIR(Color::selected) | A_BOLD;
+				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA)) | A_BOLD;
 			else if (i == msel)
-				attr = COLOR_PAIR(Color::selected);
+				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA));
 			else if (i == mpos)
-				attr = COLOR_PAIR(Color::pos) | A_BOLD;
+				attr = COLOR_PAIR(color_pair_index(COLOR_MAGENTA, COLOR_BLACK)) | A_BOLD;
 			else
-				attr = COLOR_PAIR(Color::button);
+				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_BLACK));
 			::wprintw(mwin[WindowType::footer], " ");
 			::wattron(mwin[WindowType::footer], attr);
 			::wprintw(mwin[WindowType::footer], "%s", button_string(i));
@@ -997,10 +1023,127 @@ public:
 		::wrefresh(win);
 	}
 
+	bool consume_ansi_escape_sequence(std::vector<int>& tokens, std::string_view& sv)
+	{
+		if (sv.front() != 0x1b)
+			return false;
+		sv.remove_prefix(1);
+		if (sv.front() != '[')
+			return false;
+		sv.remove_prefix(1);
+
+		tokens.clear();
+		std::string token;
+
+		while (!sv.empty()) {
+			const char c = sv.front();
+			sv.remove_prefix(1);
+			switch (c) {
+			case 'm':
+			case ';':
+				if (!token.empty())
+					tokens.push_back(std::stoi(token));
+				token.clear();
+				if (c == 'm')
+					return true;
+				break;
+			case ' ': /* skip space */
+				break;
+			case '0':
+			case '1':
+			case '2':
+			case '3':
+			case '4':
+			case '5':
+			case '6':
+			case '7':
+			case '8':
+			case '9':
+				//if (token.size() > 2)
+				//	return false;
+				token.push_back(c);
+				break;
+			default:
+				throw std::runtime_error("ansi token error");
+				return false;
+			}
+		}
+		return false;
+	}
+
 	void refresh_graph(WINDOW* win, const std::string& input)
 	{
+
 		::wclear(win);
-		::wprintw(win, input.c_str());
+		::wmove(win, 0, 0);
+
+		std::string_view sv(input);
+		std::vector<int> tokens;
+
+		/* remove first linefeed */
+		if (!sv.empty() && sv.front() == '\f')
+			sv.remove_prefix(1);
+
+		int attr = A_NORMAL;
+		int fg = COLOR_WHITE;
+		int bg = COLOR_BLACK;
+
+		while (!sv.empty()) {
+			if (consume_ansi_escape_sequence(tokens, sv)) {
+					int next_fg = fg;
+					int next_bg = bg;
+					int next_attr = attr;
+				for (auto it = tokens.begin(); it != tokens.end(); ++it) {
+					switch (*it) {
+					case 0:		next_attr = A_NORMAL; break;
+					case 1:		next_attr |= A_BOLD; break;
+					case 22:	next_attr &= ~(A_BOLD); break;
+					case 3:		next_attr |= A_ITALIC; break;
+					case 23:	next_attr &= ~(A_ITALIC); break;
+					case 30:	next_fg = COLOR_BLACK; break;
+					case 31:	next_fg = COLOR_RED; break;
+					case 32:	next_fg = COLOR_GREEN; break;
+					case 33:	next_fg = COLOR_YELLOW; break;
+					case 34:	next_fg = COLOR_BLUE; break;
+					case 35:	next_fg = COLOR_MAGENTA; break;
+					case 36:	next_fg = COLOR_CYAN; break;
+					case 37:
+					case 39:	next_fg = COLOR_WHITE; break;
+					case 38:
+						/* foreground rgb or palette */
+						throw std::runtime_error("fg colour palette/rgb not supported");
+					case 40:
+					case 49:	next_bg = COLOR_BLACK; break;
+					case 41:	next_bg = COLOR_RED; break;
+					case 42:	next_bg = COLOR_GREEN; break;
+					case 43:	next_bg = COLOR_YELLOW; break;
+					case 44:	next_bg = COLOR_BLUE; break;
+					case 45:	next_bg = COLOR_MAGENTA; break;
+					case 46:	next_bg = COLOR_CYAN; break;
+					case 47:	next_bg = COLOR_WHITE; break;
+					case 48:
+						/* background rgb or palette */
+						throw std::runtime_error("bg colour palette/rgb not supported");
+					default:
+						throw std::runtime_error("unknown token: " + std::to_string(*it));
+					}
+				}
+				/* apply unless no change */
+				if (next_fg != fg || next_bg != bg || next_attr != attr) {
+					fg = next_fg;
+					bg = next_bg;
+					attr = next_attr;
+					::wattron(win, attr | COLOR_PAIR(color_pair_index(fg, bg)));
+				}
+			}
+			else {
+				if (sv.empty())
+					break;
+				::waddnstr(win, &sv.front(), 1);
+				sv.remove_prefix(1);
+			}
+		}
+
 		::wrefresh(win);
 	}
 
