@@ -777,13 +777,20 @@ public:
 
 		/* Add instructions */
 		gnuplot_stdin += "set terminal dumb ansi " + std::to_string(max.x) + "," + std::to_string(max.y * 0.5) + " nofeed\n";
-		gnuplot_stdin += "set margin -1, -1, 0, 0\n";
-		gnuplot_stdin += "set offsets 0, 0, 5, 5\n";
+		/* gnuplot recommends default with ansi */
 		gnuplot_stdin += "set colorsequence default\n";
+		/* remove top and bottom margins, left and right remain auto-calculated (-1) */
+		gnuplot_stdin += "set margin -1, -1, 0, 0\n";
+		/* Extend min and max y-values by 5 to clearly show full graph */
+		gnuplot_stdin += "set offsets 0, 0, 5, 5\n";
+		/* Place plot keys outside graph */
 		gnuplot_stdin += "set key outside\n";
+		/* Hide xtics*/
 		gnuplot_stdin += "set format x \"\"\n";
 		gnuplot_stdin += "set xtics scale 0 nomirror\n";
+		/* ytics only on left side */
 		gnuplot_stdin += "set ytics nomirror\n";
+		/* Add prefix to ylabels (i.e. V for voltage) */
 		gnuplot_stdin += std::string("set format y \"") + gnuplot_yformat(yformat) + "\"\n";
 
 		/* Add plots */
