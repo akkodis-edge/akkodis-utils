@@ -776,13 +776,12 @@ public:
 		}
 
 		/* Add instructions */
-		gnuplot_stdin += "set terminal dumb ansi " + std::to_string(max.x) + "," + std::to_string(max.y - 1) + "\n";
+		gnuplot_stdin += "set terminal dumb ansi " + std::to_string(max.x) + "," + std::to_string(max.y * 0.5) + " nofeed\n";
+		gnuplot_stdin += "set margin -1, -1, -1, 0\n";
 		gnuplot_stdin += "set colorsequence default\n";
-		gnuplot_stdin += "set xdata time\n";
-		gnuplot_stdin += "set timefmt \"%s\"\n";
 		gnuplot_stdin += "set key outside\n";
 		gnuplot_stdin += "set format x \"\"\n";
-		gnuplot_stdin += "set xtics nomirror time\n";
+		gnuplot_stdin += "set xtics nomirror\n";
 		gnuplot_stdin += "set ytics nomirror\n";
 		gnuplot_stdin += std::string("set format y \"") + gnuplot_yformat(yformat) + "\"\n";
 
