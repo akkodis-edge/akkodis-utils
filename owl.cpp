@@ -827,6 +827,7 @@ public:
 		month,
 		week,
 		day,
+		hour_8,
 		hour,
 		minute,
 	};
@@ -878,6 +879,8 @@ public:
 			return "WEEK";
 		case Button::day:
 			return "DAY";
+		case Button::hour_8:
+			return "8-HOUR";
 		case Button::hour:
 			return "HOUR";
 		case Button::minute:
@@ -897,6 +900,8 @@ public:
 			return 60.0 * 60.0 * 24.0 * 7.0 / points;
 		case Button::day:
 			return 60.0 * 60.0 * 24.0 / points;
+		case Button::hour_8:
+			return 60.0 * 60.0 * 8.0 / points;
 		case Button::hour:
 			return 60.0 * 60.0 / points;
 		case Button::minute:
