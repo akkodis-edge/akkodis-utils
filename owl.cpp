@@ -192,31 +192,27 @@ public:
 	}
 
 	/* Write from buf to pipe. Bytes written returned */
-	std::size_t write(std::span<const uint8_t> buf)
+	size_t write(std::span<const uint8_t> buf)
 	{
-		std::size_t bytes = 0;
 		if (!mfd.valid())
 			return 0;
 
-		while (bytes < buf.size()) {
-			const ssize_t r = ::write(mfd.get(), buf.data() + bytes, buf.size() - bytes);
-			if (r < 0) {
-				const int e = errno;
-				if (e == EAGAIN || EINTR)
-					break;
-				if (e == EPIPE) {
-					mfd.close();
-					break;
-				}
-				throw std::system_error(e, std::generic_category(), "pipe: failed read");
-			}
-			if (r == 0) { // EOF received
+		const ssize_t r = ::write(mfd.get(), buf.data(), buf.size());
+		if (r < 0) {
+			const int e = errno;
+			if (e == EAGAIN || EINTR)
+				return 0;
+			if (e == EPIPE) {
 				mfd.close();
-				break;
+				return 0;
 			}
-			bytes += r;
+			throw std::system_error(e, std::generic_category(), "pipe: failed write");
 		}
-		return bytes;
+		if (r == 0) { // EOF received
+			mfd.close();
+			return 0;
+		}
+		return r;
 	}
 
 private:
@@ -378,28 +374,41 @@ std::string run(const Args& args, const std::string& input)
 			if (close(pidfd) != 0)
 				throw std::system_error(errno, std::generic_category(), "process close: failed");
 			pidfd = -1;
+			/* set read flag to ensure read of any remaining data in pipe,
+			 * unless already closed. */
+			if ((pfd[POLL_READ].events & POLLIN) == POLLIN)
+				pfd[POLL_READ].revents |= POLLIN;
 		}
 
 		/* read from child stdout */
 		if (pfd[POLL_READ].revents != 0) {
 			pfd[POLL_READ].revents = 0;
-			auto buf = buffer.get_free();
-			const size_t bytes = parent_stdin.read(buf);
-			buffer.commit(bytes);
-			/* pipe closed if 0 */
-			if (bytes == 0)
-				pfd[POLL_READ].events = 0;
-			/* no more to read if returned bytes is less than buffer size */
-			if (bytes < buf.size())
-				break;
+			/* read as long as whole buffer is consumed */
+			while (true) {
+				auto buf = buffer.get_free();
+				const size_t bytes = parent_stdin.read(buf);
+				if (bytes == 0) /* pipe closed if 0, stop polling */
+					pfd[POLL_READ].events = 0;
+				else
+					buffer.commit(bytes);
+				/* no more to read if whole buffer not consumed */
+				if (bytes < buf.size())
+					break;
+			}
 		}
 
 		/* write to child stdin */
 		if ((pfd[POLL_WRITE].revents & POLLOUT) == POLLOUT) {
 			pfd[POLL_WRITE].revents = 0;
-			parent_stdout.write(data_to_child);
-			/* assume all data written */
-			pfd[POLL_WRITE].events = 0;
+			const size_t bytes = parent_stdout.write(data_to_child);
+			if (bytes > 0)
+				data_to_child = data_to_child.subspan(bytes);
+			/* close if no more to send */
+			if (data_to_child.empty())
+				parent_stdout.fd().close();
+			/* Disable polling if pipe was closed */
+			if (!parent_stdout.fd().valid())
+				pfd[POLL_WRITE].events = 0;
 		}
 
 		if (pidfd < 0) /* done */
