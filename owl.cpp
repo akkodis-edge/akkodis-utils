@@ -822,7 +822,7 @@ private:
 
 class Curses {
 public:
-	enum Button {
+	enum RangeButton {
 		year,
 		month,
 		week,
@@ -861,50 +861,52 @@ public:
 	}
 
 	enum class Flags {
-		dirty_footer = 1 << 0,
-		dirty_graph1 = 1 << 1,
-		dirty_graph2 = 1 << 2,
-		dirty_all    = dirty_footer | dirty_graph1 | dirty_graph2,
-		update_range = 1 << 3,
+		redraw_footer = 1 << 0,
+		redraw_graph1 = 1 << 1,
+		redraw_graph2 = 1 << 2,
+		redraw_all    = redraw_footer | redraw_graph1 | redraw_graph2,
+		update_data1 = 1 << 3,
+		update_data2 = 1 << 4,
+		update_all   = update_data1 | update_data2,
 	};
 
-	const char* button_string(int button)
+	const char* rangebutton_string(int button)
 	{
 		switch (button) {
-		case Button::year:
+		case RangeButton::year:
 			return "YEAR";
-		case Button::month:
+		case RangeButton::month:
 			return "MONTH";
-		case Button::week:
+		case RangeButton::week:
 			return "WEEK";
-		case Button::day:
+		case RangeButton::day:
 			return "DAY";
-		case Button::hour_8:
+		case RangeButton::hour_8:
 			return "8-HOUR";
-		case Button::hour:
+		case RangeButton::hour:
 			return "HOUR";
-		case Button::minute:
+		case RangeButton::minute:
 			return "MINUTE";
 		}
 		return "INVAL";
 	}
 
-	double button_to_interval(int button, int points)
+	double rangebutton_to_interval(int button, int points)
 	{
 		switch (button) {
-		case Button::year:
+		case RangeButton::year:
 			return 60.0 * 60.0 * 24.0 * 365.0 / points;
-		case Button::month:
+		case RangeButton::month:
 			return 60.0 * 60.0 * 24.0 * 30.0 / points;
-		case Button::week:
+		case RangeButton::week:
 			return 60.0 * 60.0 * 24.0 * 7.0 / points;
-		case Button::day:
+		case RangeButton::day:
 			return 60.0 * 60.0 * 24.0 / points;
-		case Button::hour_8:
+		case RangeButton::hour_8:
 			return 60.0 * 60.0 * 8.0 / points;
-		case Button::hour:
+		case RangeButton::hour:
 			return 60.0 * 60.0 / points;
-		case Button::minute:
+		case RangeButton::minute:
 			return 60.0 / points;
 		}
 		throw std::runtime_error("Invalid button for range: " + std::to_string(button));
@@ -949,19 +951,19 @@ public:
 		 * all buttons to roughly middle of screen */
 		::wmove(mwin[WindowType::footer], 1, (max.x / 2) - 20);
 		/* print all buttons */
-		for (int i = Button::year; i < Button::minute + 1; ++i) {
+		for (int i = RangeButton::year; i < RangeButton::minute + 1; ++i) {
 			int attr {0};
-			if (i == msel && i == mpos)
+			if (i == mrange_sel && i == mrange_pos)
 				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA)) | A_BOLD;
-			else if (i == msel)
+			else if (i == mrange_sel)
 				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA));
-			else if (i == mpos)
+			else if (i == mrange_pos)
 				attr = COLOR_PAIR(color_pair_index(COLOR_MAGENTA, COLOR_BLACK)) | A_BOLD;
 			else
 				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_BLACK));
 			::wprintw(mwin[WindowType::footer], " ");
 			::wattron(mwin[WindowType::footer], attr);
-			::wprintw(mwin[WindowType::footer], "%s", button_string(i));
+			::wprintw(mwin[WindowType::footer], "%s", rangebutton_string(i));
 			::wattroff(mwin[WindowType::footer], attr);
 			::wprintw(mwin[WindowType::footer], " ");
 		}
@@ -973,8 +975,8 @@ public:
 
 	void handle_input()
 	{
-		int new_pos {mpos};
-		int new_sel {msel};
+		int new_range_pos {mrange_pos};
+		int new_range_sel {mrange_sel};
 		bool resize {false};
 
 		while (true) {
@@ -984,15 +986,15 @@ public:
 
 			switch (c) {
 			case KEY_LEFT:
-				if (new_pos > Button::year)
-					new_pos--;
+				if (new_range_pos > RangeButton::year)
+					new_range_pos--;
 				break;
 			case KEY_RIGHT:
-				if (new_pos < Button::minute)
-					new_pos++;
+				if (new_range_pos < RangeButton::minute)
+					new_range_pos++;
 				break;
 			case ' ':
-				new_sel = new_pos;
+				new_range_sel = new_range_pos;
 				break;
 			case KEY_RESIZE:
 				resize = true;
@@ -1001,19 +1003,19 @@ public:
 		}
 
 		/* check whether to redraw footer */
-		if (new_pos != mpos || new_sel != msel)
-			mflags |= Flags::dirty_footer;
+		if (new_range_pos != mrange_pos || new_range_sel != mrange_sel)
+			mflags |= Flags::redraw_footer;
 		/* check whether data range has changed */
-		if (new_sel != msel)
-			mflags |= Flags::update_range;
+		if (new_range_sel != mrange_sel)
+			mflags |= Flags::update_all;
 
-		mpos = new_pos;
-		msel = new_sel;
+		mrange_pos = new_range_pos;
+		mrange_sel = new_range_sel;
 
 		/* resize screen and redraw all */
 		if (resize) {
 			mwin.resize(ncurses::window::size(mstdscr));
-			mflags |= Flags::dirty_all;
+			mflags |= Flags::redraw_all;
 		}
 	}
 
@@ -1172,44 +1174,50 @@ public:
 	{
 		handle_input();
 
-		if ((mflags & Flags::update_range) == Flags::update_range) {
+		if ((mflags & Flags::update_data1) == Flags::update_data1) {
 			const int points {100};
-			const double interval = button_to_interval(msel, points);
-			std::vector<struct libowl_filter> graph1_filters(1);
-			int r = libowl_filter_type(&graph1_filters.at(0), LIBOWL_OP_EQUAL, LIBOWL_SENSOR_TEMP);
+			const double interval = rangebutton_to_interval(mrange_sel, points);
+			std::vector<struct libowl_filter> filters(1);
+			const int r = libowl_filter_type(&filters.at(0), LIBOWL_OP_EQUAL, LIBOWL_SENSOR_TEMP);
 			if (r != 0)
 				throw std::system_error(-r, std::generic_category(), "Failed creating filter");
-			mdp_graph1 = mowl.create_datapoints(points, interval, graph1_filters, LIBOWL_DATAPOINTS_AVG);
-			std::vector<struct libowl_filter> graph2_filters(1);
-			r = libowl_filter_type(&graph2_filters.at(0), LIBOWL_OP_EQUAL, LIBOWL_SENSOR_RATIO);
+			mdp_graph1 = mowl.create_datapoints(points, interval, filters, LIBOWL_DATAPOINTS_AVG);
+			mflags &= ~(Flags::update_data1);
+		}
+
+		if ((mflags & Flags::update_data2) == Flags::update_data2) {
+			const int points {100};
+			const double interval = rangebutton_to_interval(mrange_sel, points);
+			std::vector<struct libowl_filter> filters(1);
+			const int r = libowl_filter_type(&filters.at(0), LIBOWL_OP_EQUAL, LIBOWL_SENSOR_RATIO);
 			if (r != 0)
 				throw std::system_error(-r, std::generic_category(), "Failed creating filter");
-			mdp_graph2 = mowl.create_datapoints(points, interval, graph2_filters, LIBOWL_DATAPOINTS_AVG);
-			mflags &= ~(Flags::update_range);
+			mdp_graph2 = mowl.create_datapoints(points, interval, filters, LIBOWL_DATAPOINTS_AVG);
+			mflags &= ~(Flags::update_data2);
 		}
 
 		/* check if datapoints have updates and redraw graph if yes */
 		if (mdp_graph1.update())
-			mflags |= Flags::dirty_graph1;
+			mflags |= Flags::redraw_graph1;
 		if (mdp_graph2.update())
-			mflags |= Flags::dirty_graph2;
+			mflags |= Flags::redraw_graph2;
 
 		/* redraw if needed */
-		if ((mflags & Flags::dirty_graph1) == Flags::dirty_graph1) {
+		if ((mflags & Flags::redraw_graph1) == Flags::redraw_graph1) {
 			mgnuplot_graph1.update(mdp_graph1, ncurses::window::size(mwin[WindowType::graph1]), LIBOWL_SENSOR_TEMP);
 			refresh_graph(mwin[WindowType::graph1], mgnuplot_graph1.plot());
 			refresh_info(mwin[WindowType::graph1_info], mdp_graph1);
-			mflags &= ~(Flags::dirty_graph1);
+			mflags &= ~(Flags::redraw_graph1);
 		}
-		if ((mflags & Flags::dirty_graph2) == Flags::dirty_graph2) {
+		if ((mflags & Flags::redraw_graph2) == Flags::redraw_graph2) {
 			mgnuplot_graph2.update(mdp_graph2, ncurses::window::size(mwin[WindowType::graph2]), LIBOWL_SENSOR_RATIO);
 			refresh_graph(mwin[WindowType::graph2], mgnuplot_graph2.plot());
 			refresh_info(mwin[WindowType::graph2_info], mdp_graph2);
-			mflags &= ~(Flags::dirty_graph2);
+			mflags &= ~(Flags::redraw_graph2);
 		}
-		if ((mflags & Flags::dirty_footer) == Flags::dirty_footer) {
+		if ((mflags & Flags::redraw_footer) == Flags::redraw_footer) {
 			refresh_footer();
-			mflags &= ~(Flags::dirty_footer);
+			mflags &= ~(Flags::redraw_footer);
 		}
 	}
 
@@ -1221,9 +1229,9 @@ private:
 	Gnuplot mgnuplot_graph2;
 	WINDOW *mstdscr;
 	Windows mwin;
-	int msel {Button::hour};
-	int mpos {Button::hour};
-	Flags mflags {Flags::dirty_all | Flags::update_range};
+	int mrange_sel {RangeButton::hour};
+	int mrange_pos {RangeButton::hour};
+	Flags mflags {Flags::redraw_all | Flags::update_all};
 };
 
 int main(int argc, char *argv[])
