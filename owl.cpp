@@ -724,7 +724,7 @@ static const char* gnuplot_yformat(int type)
 	case LIBOWL_SENSOR_RATIO:
 		return "%.1f%%";
 	case LIBOWL_SENSOR_COUNTER:
-		return "%d";
+		return "%.0f";
 	}
 	return "%.1f";
 }
@@ -832,6 +832,20 @@ public:
 		minute,
 	};
 
+	enum TypeButton {
+		temp,
+		volt,
+		curr,
+		ratio,
+		count,
+	};
+
+	enum ButtonRow {
+		type1,
+		type2,
+		range,
+	};
+
 	int color_multiplier(int color)
 	{
 		switch (color) {
@@ -912,6 +926,40 @@ public:
 		throw std::runtime_error("Invalid button for range: " + std::to_string(button));
 	}
 
+	const char* typebutton_string(int button)
+	{
+		switch (button) {
+		case TypeButton::temp:
+			return "C";
+		case TypeButton::volt:
+			return "V";
+		case TypeButton::curr:
+			return "A";
+		case TypeButton::ratio:
+			return "%";
+		case TypeButton::count:
+			return "N";
+		}
+		return "?";
+	}
+
+	int typebutton_to_type(int button)
+	{
+		switch (button) {
+		case TypeButton::temp:
+			return LIBOWL_SENSOR_TEMP;
+		case TypeButton::volt:
+			return LIBOWL_SENSOR_VOLTAGE;
+		case TypeButton::curr:
+			return LIBOWL_SENSOR_CURRENT;
+		case TypeButton::ratio:
+			return LIBOWL_SENSOR_RATIO;
+		case TypeButton::count:
+			return LIBOWL_SENSOR_COUNTER;
+		}
+		throw std::runtime_error("Invalid button for type: " + std::to_string(button));
+	}
+
 	Curses(Owl owl)
 		: mowl(std::move(owl)), mstdscr(::initscr()), mwin(ncurses::window::size(mstdscr))
 	{
@@ -946,18 +994,57 @@ public:
 		/* clear window content */
 		::wclear(mwin[WindowType::footer]);
 		/* get maximum size */
-		Size max = ncurses::window::size(mwin[WindowType::footer]);
-		/* Move cursor to middle row, positioned to print
-		 * all buttons to roughly middle of screen */
-		::wmove(mwin[WindowType::footer], 1, (max.x / 2) - 20);
-		/* print all buttons */
+
+		/* top row has graph1 controls */
+		::wmove(mwin[WindowType::footer], 0, 10);
+		::wprintw(mwin[WindowType::footer], "top graph type: ");
+		for (int i = TypeButton::temp; i < TypeButton::count + 1; ++i) {
+			int attr {0};
+			if (mrow == ButtonRow::type1 && i == mtype1_sel && i == mtype1_pos)
+				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA)) | A_BOLD;
+			else if (i == mtype1_sel)
+				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA));
+			else if (mrow == ButtonRow::type1 && i == mtype1_pos)
+				attr = COLOR_PAIR(color_pair_index(COLOR_MAGENTA, COLOR_BLACK)) | A_BOLD;
+			else
+				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_BLACK));
+			::wprintw(mwin[WindowType::footer], " ");
+			::wattron(mwin[WindowType::footer], attr);
+			::wprintw(mwin[WindowType::footer], "%s", typebutton_string(i));
+			::wattroff(mwin[WindowType::footer], attr);
+			::wprintw(mwin[WindowType::footer], " ");
+		}
+
+		/* middle row has graph2 controls */
+		::wmove(mwin[WindowType::footer], 1, 10);
+		::wprintw(mwin[WindowType::footer], "bot graph type: ");
+		for (int i = TypeButton::temp; i < TypeButton::count + 1; ++i) {
+			int attr {0};
+			if (mrow == ButtonRow::type2 && i == mtype2_sel && i == mtype2_pos)
+				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA)) | A_BOLD;
+			else if (i == mtype2_sel)
+				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA));
+			else if (mrow == ButtonRow::type2 && i == mtype2_pos)
+				attr = COLOR_PAIR(color_pair_index(COLOR_MAGENTA, COLOR_BLACK)) | A_BOLD;
+			else
+				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_BLACK));
+			::wprintw(mwin[WindowType::footer], " ");
+			::wattron(mwin[WindowType::footer], attr);
+			::wprintw(mwin[WindowType::footer], "%s", typebutton_string(i));
+			::wattroff(mwin[WindowType::footer], attr);
+			::wprintw(mwin[WindowType::footer], " ");
+		}
+
+		/* bottom row has data range */
+		::wmove(mwin[WindowType::footer], 2, 10);
+		::wprintw(mwin[WindowType::footer], "data range: ");
 		for (int i = RangeButton::year; i < RangeButton::minute + 1; ++i) {
 			int attr {0};
-			if (i == mrange_sel && i == mrange_pos)
+			if (mrow == ButtonRow::range && i == mrange_sel && i == mrange_pos)
 				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA)) | A_BOLD;
 			else if (i == mrange_sel)
 				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_MAGENTA));
-			else if (i == mrange_pos)
+			else if (mrow == ButtonRow::range && i == mrange_pos)
 				attr = COLOR_PAIR(color_pair_index(COLOR_MAGENTA, COLOR_BLACK)) | A_BOLD;
 			else
 				attr = COLOR_PAIR(color_pair_index(COLOR_BLUE, COLOR_BLACK));
@@ -967,8 +1054,8 @@ public:
 			::wattroff(mwin[WindowType::footer], attr);
 			::wprintw(mwin[WindowType::footer], " ");
 		}
-		/* add akkodis to bottom left */
-		::mvwprintw(mwin[WindowType::footer], 2, 0, "Akkodis Edge");
+		/* add akkodis to bottom right */
+		::mvwprintw(mwin[WindowType::footer], 2, -1, "Akkodis Edge");
 		/* output */
 		::wrefresh(mwin[WindowType::footer]);
 	}
@@ -977,6 +1064,12 @@ public:
 	{
 		int new_range_pos {mrange_pos};
 		int new_range_sel {mrange_sel};
+		int new_type1_pos {mtype1_pos};
+		int new_type1_sel {mtype1_sel};
+		int new_type2_pos {mtype2_pos};
+		int new_type2_sel {mtype2_sel};
+		int new_row {mrow};
+
 		bool resize {false};
 
 		while (true) {
@@ -986,15 +1079,57 @@ public:
 
 			switch (c) {
 			case KEY_LEFT:
-				if (new_range_pos > RangeButton::year)
-					new_range_pos--;
+				switch  (new_row) {
+				case ButtonRow::type1:
+					if (new_type1_pos > TypeButton::temp)
+						new_type1_pos--;
+					break;
+				case ButtonRow::type2:
+					if (new_type2_pos > TypeButton::temp)
+						new_type2_pos--;
+					break;
+				case ButtonRow::range:
+					if (new_range_pos > RangeButton::year)
+						new_range_pos--;
+					break;
+				}
 				break;
 			case KEY_RIGHT:
-				if (new_range_pos < RangeButton::minute)
-					new_range_pos++;
+				switch  (new_row) {
+				case ButtonRow::type1:
+					if (new_type1_pos < TypeButton::count)
+						new_type1_pos++;
+					break;
+				case ButtonRow::type2:
+					if (new_type2_pos < TypeButton::count)
+						new_type2_pos++;
+					break;
+				case ButtonRow::range:
+					if (new_range_pos < RangeButton::minute)
+						new_range_pos++;
+					break;
+				}
+				break;
+			case KEY_UP:
+				if (new_row > ButtonRow::type1)
+					new_row--;
+				break;
+			case KEY_DOWN:
+				if (new_row < ButtonRow::range)
+					new_row++;
 				break;
 			case ' ':
-				new_range_sel = new_range_pos;
+				switch (new_row) {
+				case ButtonRow::type1:
+					new_type1_sel = new_type1_pos;
+					break;
+				case ButtonRow::type2:
+					new_type2_sel = new_type2_pos;
+					break;
+				case ButtonRow::range:
+					new_range_sel = new_range_pos;
+					break;
+				}
 				break;
 			case KEY_RESIZE:
 				resize = true;
@@ -1003,14 +1138,28 @@ public:
 		}
 
 		/* check whether to redraw footer */
-		if (new_range_pos != mrange_pos || new_range_sel != mrange_sel)
+		if (new_range_pos != mrange_pos || new_range_sel != mrange_sel
+			|| new_type1_pos != mtype1_pos || new_type1_sel != mtype1_sel
+			|| new_type2_pos != mtype2_pos || new_type2_sel != mtype2_sel
+			|| new_row != mrow)
 			mflags |= Flags::redraw_footer;
+
 		/* check whether data range has changed */
 		if (new_range_sel != mrange_sel)
 			mflags |= Flags::update_all;
+		/* check whether types have changes */
+		if (new_type1_sel != mtype1_sel)
+			mflags |= Flags::update_data1;
+		if (new_type2_sel != mtype2_sel)
+			mflags |= Flags::update_data2;
 
 		mrange_pos = new_range_pos;
 		mrange_sel = new_range_sel;
+		mtype1_pos = new_type1_pos;
+		mtype1_sel = new_type1_sel;
+		mtype2_pos = new_type2_pos;
+		mtype2_sel = new_type2_sel;
+		mrow = new_row;
 
 		/* resize screen and redraw all */
 		if (resize) {
@@ -1178,22 +1327,24 @@ public:
 			const int points {100};
 			const double interval = rangebutton_to_interval(mrange_sel, points);
 			std::vector<struct libowl_filter> filters(1);
-			const int r = libowl_filter_type(&filters.at(0), LIBOWL_OP_EQUAL, LIBOWL_SENSOR_TEMP);
+			const int r = libowl_filter_type(&filters.at(0), LIBOWL_OP_EQUAL, typebutton_to_type(mtype1_sel));
 			if (r != 0)
 				throw std::system_error(-r, std::generic_category(), "Failed creating filter");
 			mdp_graph1 = mowl.create_datapoints(points, interval, filters, LIBOWL_DATAPOINTS_AVG);
 			mflags &= ~(Flags::update_data1);
+			mflags |= Flags::redraw_graph1;
 		}
 
 		if ((mflags & Flags::update_data2) == Flags::update_data2) {
 			const int points {100};
 			const double interval = rangebutton_to_interval(mrange_sel, points);
 			std::vector<struct libowl_filter> filters(1);
-			const int r = libowl_filter_type(&filters.at(0), LIBOWL_OP_EQUAL, LIBOWL_SENSOR_RATIO);
+			const int r = libowl_filter_type(&filters.at(0), LIBOWL_OP_EQUAL, typebutton_to_type(mtype2_sel));
 			if (r != 0)
 				throw std::system_error(-r, std::generic_category(), "Failed creating filter");
 			mdp_graph2 = mowl.create_datapoints(points, interval, filters, LIBOWL_DATAPOINTS_AVG);
 			mflags &= ~(Flags::update_data2);
+			mflags |= Flags::redraw_graph2;
 		}
 
 		/* check if datapoints have updates and redraw graph if yes */
@@ -1204,13 +1355,13 @@ public:
 
 		/* redraw if needed */
 		if ((mflags & Flags::redraw_graph1) == Flags::redraw_graph1) {
-			mgnuplot_graph1.update(mdp_graph1, ncurses::window::size(mwin[WindowType::graph1]), LIBOWL_SENSOR_TEMP);
+			mgnuplot_graph1.update(mdp_graph1, ncurses::window::size(mwin[WindowType::graph1]), typebutton_to_type(mtype1_sel));
 			refresh_graph(mwin[WindowType::graph1], mgnuplot_graph1.plot());
 			refresh_info(mwin[WindowType::graph1_info], mdp_graph1);
 			mflags &= ~(Flags::redraw_graph1);
 		}
 		if ((mflags & Flags::redraw_graph2) == Flags::redraw_graph2) {
-			mgnuplot_graph2.update(mdp_graph2, ncurses::window::size(mwin[WindowType::graph2]), LIBOWL_SENSOR_RATIO);
+			mgnuplot_graph2.update(mdp_graph2, ncurses::window::size(mwin[WindowType::graph2]), typebutton_to_type(mtype2_sel));
 			refresh_graph(mwin[WindowType::graph2], mgnuplot_graph2.plot());
 			refresh_info(mwin[WindowType::graph2_info], mdp_graph2);
 			mflags &= ~(Flags::redraw_graph2);
@@ -1231,6 +1382,11 @@ private:
 	Windows mwin;
 	int mrange_sel {RangeButton::hour};
 	int mrange_pos {RangeButton::hour};
+	int mtype1_sel {TypeButton::temp};
+	int mtype1_pos {TypeButton::temp};
+	int mtype2_sel {TypeButton::ratio};
+	int mtype2_pos {TypeButton::ratio};
+	int mrow {ButtonRow::range};
 	Flags mflags {Flags::redraw_all | Flags::update_all};
 };
 
