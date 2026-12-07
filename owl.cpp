@@ -1176,21 +1176,20 @@ public:
 		}
 
 		/* check if datapoints have updates and redraw graph if yes */
-		if (mdp_graph1.update()) {
-			mgnuplot_graph1.update(mdp_graph1, ncurses::window::size(mwin[WindowType::graph1]), LIBOWL_SENSOR_TEMP);
+		if (mdp_graph1.update())
 			mflags |= Flags::dirty_graph1;
-		}
-		if (mdp_graph2.update()) {
-			mgnuplot_graph2.update(mdp_graph2, ncurses::window::size(mwin[WindowType::graph2]), LIBOWL_SENSOR_RATIO);
+		if (mdp_graph2.update())
 			mflags |= Flags::dirty_graph2;
-		}
 
+		/* redraw if needed */
 		if ((mflags & Flags::dirty_graph1) == Flags::dirty_graph1) {
+			mgnuplot_graph1.update(mdp_graph1, ncurses::window::size(mwin[WindowType::graph1]), LIBOWL_SENSOR_TEMP);
 			refresh_graph(mwin[WindowType::graph1], mgnuplot_graph1.plot());
 			refresh_info(mwin[WindowType::graph1_info], mdp_graph1);
 			mflags &= ~(Flags::dirty_graph1);
 		}
 		if ((mflags & Flags::dirty_graph2) == Flags::dirty_graph2) {
+			mgnuplot_graph2.update(mdp_graph2, ncurses::window::size(mwin[WindowType::graph2]), LIBOWL_SENSOR_RATIO);
 			refresh_graph(mwin[WindowType::graph2], mgnuplot_graph2.plot());
 			refresh_info(mwin[WindowType::graph2_info], mdp_graph2);
 			mflags &= ~(Flags::dirty_graph2);
