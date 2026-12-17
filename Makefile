@@ -62,8 +62,14 @@ ifeq ($(WITH_OWL), 1)
 ifneq ($(WITH_LIBOWL),1)
 $(error "ERROR: owl requires WITH_LIBOWL=1")
 endif
-	ALL_TARGETS_PYLIB += libowl.py
 	ALL_TARGETS_BIN += owl
+endif
+
+WITH_PYTHON ?= 1
+ifeq ($(WITH_PYTHON), 1)
+ifeq ($(WITH_LIBOWL), 1)
+	ALL_TARGETS_PYLIB += libowl.py
+endif
 endif
 
 .PHONY: all $(ALL_TARGETS_BIN)
