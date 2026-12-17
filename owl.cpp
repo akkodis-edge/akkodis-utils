@@ -474,6 +474,7 @@ static void print_usage()
 		<< "Options:\n"
 		<< "  -d/--database:        Path to database\n"
 		<< "  -h/--help:            This message\n"
+		<< "  --dump                Dump content of database to stdout\n"
 		<< "\n"
 		<< "Return values:\n"
 		<< "  0 if OK\n";
@@ -481,6 +482,7 @@ static void print_usage()
 
 struct Config {
 	std::string database;
+	bool dump {false};
 };
 
 enum class WindowType {
@@ -683,6 +685,11 @@ public:
 	{
 		if (mowl != nullptr)
 			libowl_close(mowl);
+	}
+
+	struct libowl* get()
+	{
+		return mowl;
 	}
 
 	Datapoints create_datapoints(int points, double interval, std::vector<struct libowl_filter> filters, int options)
@@ -1436,6 +1443,10 @@ int main(int argc, char *argv[])
 					throw std::invalid_argument("invalid argument --database");
 				config.database = *it;
 			}
+			else if (*it == "--dump") {
+				config.dump = true;
+
+			}
 			else if (*it == "-h" || *it == "--help") {
 				print_usage();
 				return EXIT_FAILURE;
@@ -1447,6 +1458,37 @@ int main(int argc, char *argv[])
 
 		if (config.database.empty())
 			throw std::invalid_argument("Missing mandatory argument --database");
+
+		if (config.dump) {
+			Owl owl(config.database);
+			std::vector<struct libowl_sensor_data> data(500);
+			int r = 0;
+			int64_t last_index = 0;
+
+			std::cout << "\"utcdate\",\"epoch\",\"name\",\"type\",\"value\"\n";
+
+			while (true) {
+				struct libowl_filter filter;
+				r = libowl_filter_index(&filter, LIBOWL_OP_GREATER_THAN, last_index);
+				if (r != 0)
+					throw std::system_error(-r, std::generic_category(), "Failed creating filter");
+
+				r = libowl_read(owl.get(), nullptr, 0, &filter, 1, data.data(), data.size());
+				if (r < 0)
+					throw std::system_error(-r, std::generic_category(), "Failed reading database");
+
+				for (int i = 0; i < r; ++i) {
+					if (data[i].index > last_index)
+						last_index = data[i].index;
+					printf("\"%s\",\"%.2f\",\"%s\",\"%s\",\"%d\"\n", epoch_to_utcstr(data[i].epoch).c_str(),
+							data[i].epoch, data[i].name, libowl_sensor_type_str(data[i].type), data[i].value);
+					libowl_sensor_data_free(&data[i]);
+				}
+				if (static_cast<size_t>(r) < data.size())
+					break; /* done */
+			}
+			return 0;
+		}
 
 		Curses curses(Owl(config.database));
 		while (1) {
