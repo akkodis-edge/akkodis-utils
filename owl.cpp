@@ -744,6 +744,7 @@ public:
 			throw std::system_error(-sensor_count, std::generic_category(), "Failed readings datapoints sensor count");
 
 		/* Add data arrays */
+		bool has_min_values {false};
 		for (int i = 0; i < sensor_count; ++i) {
 			/* retrieve sensor data */
 			char *name {nullptr};
@@ -760,6 +761,9 @@ public:
 			if (value_count < 0)
 				throw std::system_error(-value_count, std::generic_category(), "Failed readings datapoints value count");
 
+			if (value_count >= 2)
+				has_min_values = true;
+
 			for (int j = 0; j < value_count; ++j) {
 				/* Retrieve value data */
 				int value {0};
@@ -773,6 +777,12 @@ public:
 			}
 			/* terminate gnuplot data */
 			gnuplot_stdin += "EOD\n";
+		}
+
+		/* Add notice if no sensors values are available */
+		if (!has_min_values) {
+			mbuf = "No data available in selected range";
+			return;
 		}
 
 		/* Add instructions */
