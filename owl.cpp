@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <vector>
 #include <memory>
+#include <cmath>
 #include <chrono>
 #include <array>
 #include <span>
@@ -830,6 +831,37 @@ private:
 	process::Args margs {"/usr/bin/gnuplot", {}};
 };
 
+static std::string epoch_to_utcstr(double epoch)
+{
+	/* date string */
+	time_t epoch_t = static_cast<time_t>(epoch);
+	struct tm epoch_tm {};
+	if (gmtime_r(&epoch_t, &epoch_tm) == nullptr)
+		throw std::system_error(errno, std::generic_category(), "Failed gmtime_r");
+	std::string out(128, 0);
+	size_t written = strftime(out.data(), out.size(), "%Y-%m-%d %H:%M:%S", &epoch_tm);
+	if (written == 0)
+		throw std::runtime_error("strftime no bytes written to buffer");
+	/* get fractional seconds */
+	std::array<char, 5> fractionstr;
+	/* ensure enough space */
+	if (written > out.size() - fractionstr.size())
+		throw std::runtime_error("strftime output unexpected");
+	double integral {0.0};
+	const double fractional = std::modf(epoch, &integral);
+	const int r = snprintf(fractionstr.data(), fractionstr.size(), "%.2f", fractional);
+	if (r < 0)
+		throw std::system_error(errno, std::generic_category(), "Failed snprintf");
+	if (static_cast<size_t>(r) >= fractionstr.size())
+		throw std::runtime_error("snprintf output truncated");
+	/* append to string */
+	out[written++] = fractionstr[1];
+	out[written++] = fractionstr[2];
+	out[written++] = fractionstr[3];
+	out.resize(written);
+	return out;
+}
+
 class Curses {
 public:
 	enum RangeButton {
@@ -1180,28 +1212,13 @@ public:
 
 	void refresh_info(WINDOW* win, const Datapoints& dp)
 	{
-		::wclear(win);
 		const auto max = ncurses::window::size(win);
 		auto [from, to] = dp.range();
-		time_t from_t = static_cast<time_t>(from);
-		struct tm from_tm {};
-		if (gmtime_r(&from_t, &from_tm) == nullptr)
-			throw std::system_error(errno, std::generic_category(), "Failed gmtime_r");
-		constexpr size_t timebuf_size {128};
-		char timebuf[timebuf_size];
-		size_t written = strftime(timebuf, 128, "%Y-%m-%d %H:%M:%S", &from_tm);
-		if (written == 0)
-			throw std::runtime_error("strftime no bytes written to buffer");
-		::mvwprintw(win, 0, 0, timebuf);
-
-		time_t to_t = static_cast<time_t>(to);
-		struct tm to_tm {};
-		if (gmtime_r(&to_t, &to_tm) == nullptr)
-			throw std::system_error(errno, std::generic_category(), "Failed gmtime_r");
-		written = strftime(timebuf, 128, "%Y-%m-%d %H:%M:%S", &to_tm);
-		if (written == 0)
-			throw std::runtime_error("strftime no bytes written to buffer");
-		::mvwprintw(win, 0, max.x - written, timebuf);
+		const std::string from_str = epoch_to_utcstr(from);
+		const std::string to_str = epoch_to_utcstr(to);
+		::wclear(win);
+		::mvwprintw(win, 0, 0, from_str.c_str());
+		::mvwprintw(win, 0, max.x - to_str.size(), to_str.c_str());
 		::wrefresh(win);
 	}
 
