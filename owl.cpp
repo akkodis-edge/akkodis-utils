@@ -799,7 +799,7 @@ public:
 		gnuplot_stdin += "set format x \"\"\n";
 		gnuplot_stdin += "set xtics scale 0 nomirror\n";
 		/* ytics only on left side */
-		gnuplot_stdin += "set ytics nomirror\n";
+		gnuplot_stdin += "set ytics scale 0 nomirror\n";
 		/* Add prefix to ylabels (i.e. V for voltage) */
 		gnuplot_stdin += std::string("set format y \"") + gnuplot_yformat(yformat) + "\"\n";
 
