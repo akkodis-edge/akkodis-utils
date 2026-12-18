@@ -1224,8 +1224,8 @@ public:
 		const std::string from_str = epoch_to_utcstr(from);
 		const std::string to_str = epoch_to_utcstr(to);
 		::wclear(win);
-		::mvwprintw(win, 0, 0, from_str.c_str());
-		::mvwprintw(win, 0, max.x - to_str.size(), to_str.c_str());
+		::mvwprintw(win, 0, 0, "%s", from_str.c_str());
+		::mvwprintw(win, 0, max.x - to_str.size(), "%s", to_str.c_str());
 		::wrefresh(win);
 	}
 
